@@ -1,5 +1,7 @@
 import Cocoa
 import Darwin
+import IOKit
+import ServiceManagement
 
 // MARK: - CPU
 
@@ -23,6 +25,117 @@ func readCPUTicks() -> Ticks? {
                   vm_address_t(UInt(bitPattern: info)),
                   vm_size_t(infoCount) * vm_size_t(MemoryLayout<integer_t>.stride))
     return t
+}
+
+// MARK: - Temperature (AppleSMC)
+
+/// 通过 AppleSMC 用户客户端读取温度传感器（已在本机实测可用的结构布局）。
+/// SMCKeyData_t 80 字节: key@0 vers@4 pLimit@12 dataSize@28 dataType@32
+///   dataAttributes@36 result@40 status@41 data8@42 data32@44 bytes@48
+final class SMCTemperatureReader {
+    private static let structSize = 80
+    private static let oKey: Int = 0
+    private static let oDataSize: Int = 28
+    private static let oDataType: Int = 32
+    private static let oResult: Int = 40
+    private static let oData8: Int = 42
+    private static let oData32: Int = 44
+    private static let oBytes: Int = 48
+
+    private static let kSMCReadKey: UInt8 = 5
+    private static let kSMCReadKeyInfo: UInt8 = 9
+
+    private var connected = false
+    private var conn: io_connect_t = 0
+
+    // Apple 封装(Package)温度键，取最大值作为 CPU 温度；Intel 机型补充 TC 键。
+    private static let sensorKeys: [String] = [
+        "Tp01", "Tp05", "Tp08", "Tp09", "Tp0D", "Tp0H", "Tp0j", "Tp0k", "Tp0l", "Tp0m",
+        "Tp0q", "Tp0r", "Tp0t", "Tp0v", "Tp0w", "Tp2a", "Tp2b", "Tp2c", "Tp2d", "Tp2e",
+        "Tp2f", "Tp2g", "Tp2h",
+        "TC0D", "TC0E", "TC0F", "TC0P", "TC0T", "TCXC", "TC01", "TC09"
+    ]
+
+    init() {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault,
+                                              IOServiceMatching("AppleSMC"))
+        guard svc != 0 else { return }
+        defer { IOObjectRelease(svc) }
+        connected = IOServiceOpen(svc, mach_task_self_, 0, &conn) == KERN_SUCCESS
+    }
+
+    deinit { if connected { IOServiceClose(conn) } }
+
+    private static func u32(_ p: UnsafeMutableRawPointer, _ off: Int) -> UnsafeMutablePointer<UInt32> {
+        p.advanced(by: off).assumingMemoryBound(to: UInt32.self)
+    }
+
+    private func call(_ inBuf: UnsafeMutableRawPointer, _ outBuf: UnsafeMutableRawPointer) -> Bool {
+        var outSize = Self.structSize
+        let r = IOConnectCallStructMethod(conn, 2, inBuf, Self.structSize, outBuf, &outSize)
+        guard r == KERN_SUCCESS else { return false }
+        return outBuf.advanced(by: Self.oResult).assumingMemoryBound(to: UInt8.self).pointee == 0
+    }
+
+    private func readKey(_ name: String) -> Double? {
+        guard connected, name.utf8.count == 4,
+              let inBuf = malloc(Self.structSize),
+              let outBuf = malloc(Self.structSize) else { return nil }
+        defer { free(inBuf); free(outBuf) }
+
+        let key = name.utf8.reduce(0 as UInt32) { ($0 << 8) | UInt32($1) }
+
+        // Step 1: key info (type + size)
+        bzero(inBuf, Self.structSize)
+        Self.u32(inBuf, Self.oKey).pointee = key
+        inBuf.advanced(by: Self.oData8).assumingMemoryBound(to: UInt8.self).pointee = Self.kSMCReadKeyInfo
+        guard call(inBuf, outBuf) else { return nil }
+        let size = Self.u32(outBuf, Self.oDataSize).pointee
+        let type = Self.u32(outBuf, Self.oDataType).pointee
+        guard size > 0, size <= 32 else { return nil }   // 防御: 非法元数据直接丢弃
+
+        // Step 2: read value
+        bzero(inBuf, Self.structSize)
+        Self.u32(inBuf, Self.oKey).pointee = key
+        Self.u32(inBuf, Self.oDataSize).pointee = size
+        inBuf.advanced(by: Self.oData8).assumingMemoryBound(to: UInt8.self).pointee = Self.kSMCReadKey
+        guard call(inBuf, outBuf) else { return nil }
+
+        let b = outBuf.advanced(by: Self.oBytes)
+        switch type {
+        case Self.fcc("flt "):
+            guard size >= 4 else { return nil }
+            let f = b.assumingMemoryBound(to: Float32.self).pointee
+            guard f.isFinite else { return nil }
+            return Double(f)
+        case Self.fcc("sp78"):
+            guard size >= 2 else { return nil }
+            let hi = UInt16(b.assumingMemoryBound(to: UInt8.self).pointee)
+            let lo = UInt16(b.advanced(by: 1).assumingMemoryBound(to: UInt8.self).pointee)
+            return Double(Int16(bitPattern: (hi << 8) | lo)) / 256.0
+        case Self.fcc("ioft"):
+            guard size >= 8 else { return nil }
+            let d = b.assumingMemoryBound(to: Double.self).pointee
+            guard d.isFinite else { return nil }
+            return d
+        default:
+            return nil
+        }
+    }
+
+    private static func fcc(_ s: String) -> UInt32 {
+        s.utf8.reduce(0 as UInt32) { ($0 << 8) | UInt32($1) }
+    }
+
+    /// 全部可用封装传感器中的最高温度；无有效读数返回 nil。
+    func packageTemperatureCelsius() -> Double? {
+        var best: Double? = nil
+        for k in Self.sensorKeys {
+            guard let v = readKey(k), v > 0, v < 120 else { continue }
+            if best == nil || v > best! { best = v }
+        }
+        return best
+    }
 }
 
 // MARK: - Memory
@@ -120,28 +233,64 @@ func netSpeedShort(_ bps: Double) -> String {
 
 // MARK: - AppDelegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     var rows: [String: NSMenuItem] = [:]
 
     var prevTicks  = readCPUTicks()
     var prevNet    = readNetworkBytes()
+    let smc        = SMCTemperatureReader()
 
     var cpuPct = 0.0, userPct = 0.0, sysPct = 0.0
+    var tempC: Double? = nil
     var upSpeed = 0.0, downSpeed = 0.0
     var timer: Timer?
+    var launchItem: NSMenuItem?
+
+    // MARK: - Launch at Login (SMAppService, macOS 13+)
+
+    private var isLaunchAtLoginEnabled: Bool {
+        if #available(macOS 13.0, *) {
+            return SMAppService.mainApp.status == .enabled
+        }
+        return false
+    }
+
+    @objc func toggleLaunchAtLogin() {
+        guard #available(macOS 13.0, *) else { return }
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            NSSound.beep()
+        }
+        launchItem?.state = isLaunchAtLoginEnabled ? .on : .off
+    }
 
     private func addRow(_ key: String, title: String = "...") {
         let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        it.isEnabled = false
+        // autoenablesItems=false 下保持 enabled，文字颜色才由 attributedTitle 决定；
+        // action 为 nil，点击无副作用。
+        it.isEnabled = true
         menu.addItem(it)
         rows[key] = it
+    }
+
+    /// 只读行的文字：主行 labelColor、缩进明细行用略浅但仍够深的 secondaryLabelColor。
+    private func setRow(_ key: String, _ s: String, emphasized: Bool = false) {
+        guard let item = rows[key] else { return }
+        let color: NSColor = emphasized ? .labelColor : .secondaryLabelColor
+        item.attributedTitle = NSAttributedString(string: s, attributes: [.foregroundColor: color])
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // CPU section
         for k in ["cpu", "user", "system", "idle"] { addRow(k) }
+        addRow("temp")
         menu.addItem(.separator())
 
         // Memory section
@@ -154,6 +303,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         // Actions
+        let launch = NSMenuItem(title: "Launch at Login",
+                                action: #selector(toggleLaunchAtLogin),
+                                keyEquivalent: "")
+        launch.target = self
+        launch.state = isLaunchAtLoginEnabled ? .on : .off
+        menu.addItem(launch)
+        launchItem = launch
+
         let am = NSMenuItem(title: "Open Activity Monitor",
                             action: #selector(openActivityMonitor),
                             keyEquivalent: "a")
@@ -164,10 +321,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 keyEquivalent: "q"))
 
         statusItem.menu = menu
+        // 关闭自动置灰，否则只读行会被系统强制淡灰、颜色改不动
+        menu.autoenablesItems = false
+        menu.delegate = self
         tick()
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        // 用户可能在「系统设置 → 通用 → 登录项」外部改动，打开时同步勾选状态
+        launchItem?.state = isLaunchAtLoginEnabled ? .on : .off
     }
 
     @objc func openActivityMonitor() {
@@ -202,36 +367,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             prevNet   = now
         }
 
+        // ── Temperature (Apple SMC package sensors) ───────────────────────────
+        tempC = smc.packageTemperatureCelsius()
+
         // ── Update menu items ─────────────────────────────────────────────────
-        rows["cpu"]?.title    = String(format: "CPU: %.1f%%", cpuPct)
-        rows["user"]?.title   = String(format: "    User:   %.1f%%", userPct)
-        rows["system"]?.title = String(format: "    System: %.1f%%", sysPct)
-        rows["idle"]?.title   = String(format: "    Idle:   %.1f%%", max(0, 100 - cpuPct))
+        setRow("cpu",    String(format: "CPU: %.1f%%", cpuPct), emphasized: true)
+        setRow("user",   String(format: "    User:   %.1f%%", userPct))
+        setRow("system", String(format: "    System: %.1f%%", sysPct))
+        setRow("idle",   String(format: "    Idle:   %.1f%%", max(0, 100 - cpuPct)))
+        setRow("temp",   tempC.map { String(format: "Temp: %.1f°C", $0) } ?? "Temp: --", emphasized: true)
 
         if let m = mem {
-            rows["mem"]?.title  = "Memory: \(gb(m.used)) / \(gb(m.total))" +
-                                  String(format: " (%.1f%%)", memPct)
-            rows["app"]?.title  = "    App:        \(gb(m.app))"
-            rows["wired"]?.title = "    Wired:      \(gb(m.wired))"
-            rows["comp"]?.title  = "    Compressed: \(gb(m.compressed))"
-            rows["free"]?.title  = "    Free:       \(gb(m.free))"
+            setRow("mem", "Memory: \(gb(m.used)) / \(gb(m.total))" +
+                          String(format: " (%.1f%%)", memPct), emphasized: true)
+            setRow("app",   "    App:        \(gb(m.app))")
+            setRow("wired", "    Wired:      \(gb(m.wired))")
+            setRow("comp",  "    Compressed: \(gb(m.compressed))")
+            setRow("free",  "    Free:       \(gb(m.free))")
         }
 
-        rows["net"]?.title  = "Network:"
-        rows["up"]?.title   = "    ↑ Upload:   \(netSpeedLong(upSpeed))"
-        rows["down"]?.title = "    ↓ Download: \(netSpeedLong(downSpeed))"
+        setRow("net",  "Network:", emphasized: true)
+        setRow("up",   "    ↑ Upload:   \(netSpeedLong(upSpeed))")
+        setRow("down", "    ↓ Download: \(netSpeedLong(downSpeed))")
 
-        // ── Status-bar button ─────────────────────────────────────────────────
-        let netPart = "↑\(netSpeedShort(upSpeed)) ↓\(netSpeedShort(downSpeed))"
-        let text    = String(format: "CPU %2.0f%%  MEM %2.0f%%  ", cpuPct, memPct) + netPart
+        // ── Status-bar button: 两行，绘制成图片以精确控制垂直位置 ────────────────
+        //   上行: CPU% + ↑上传速度
+        //   下行: 温度 + ↓下载速度
+        let tempStr = tempC.map { String(format: "%.0f°C", $0) } ?? "--"
+        let cpuStr  = String(format: "%.0f%%", cpuPct)
+        // 左列统一宽度后再加固定右间距，上下行箭头纵向对齐
+        let leftWidth = max(cpuStr.count, tempStr.count)
+        let cpuPad  = cpuStr  + String(repeating: " ", count: leftWidth - cpuStr.count) + "  "
+        let tempPad = tempStr + String(repeating: " ", count: leftWidth - tempStr.count) + "  "
+        let line1 = cpuPad  + "↑" + netSpeedShort(upSpeed)
+        let line2 = tempPad + "↓" + netSpeedShort(downSpeed)
 
-        var attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        ]
-        if cpuPct >= 85 || memPct >= 90 {
-            attrs[.foregroundColor] = NSColor.systemRed
+        let alert = cpuPct >= 85 || (tempC ?? 0) >= 95
+        // 常规：模板色(系统按菜单栏背景自动渲染黑/白)；告警：亮黄色
+        statusItem.button?.image = AppDelegate.makeStatusImage(line1: line1, line2: line2, alert: alert)
+        statusItem.button?.imagePosition = .imageOnly
+        statusItem.button?.title = ""
+    }
+
+    /// 手绘状态栏文字。常规用模板图(系统按菜单栏明暗自动渲染黑/白)，
+    /// 告警用亮黄色(非模板)。flipped(左上原点) 绘制回调坐标系直观、文字不镜像。
+    static func makeStatusImage(line1: String, line2: String, alert: Bool, verticalNudge: CGFloat = -1.0) -> NSImage {
+        let barH = NSStatusBar.system.thickness
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        let lineHeight = (barH / 2).rounded(.up)
+
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        let w1 = (line1 as NSString).size(withAttributes: attrs).width
+        let w2 = (line2 as NSString).size(withAttributes: attrs).width
+        let hPad: CGFloat = 2
+        let width = max(w1, w2) + hPad * 2
+        let totalTextH = lineHeight * 2
+        // 左上原点: 两行整体在 barH 中居中，再叠加 nudge
+        let top = ((barH - totalTextH) / 2).rounded(.down) + verticalNudge
+
+        // 模板图须用不透明黑色绘制，isTemplate 才会让系统整体重着色为黑/白；
+        // 告警时用固定亮黄色并关闭模板，颜色才会真实显示。
+        let drawColor: NSColor = alert
+            ? NSColor(srgbRed: 1.0, green: 0.84, blue: 0.0, alpha: 1.0)
+            : .black
+        let drawAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: drawColor]
+
+        let image = NSImage(size: NSSize(width: width, height: barH), flipped: true) { _ in
+            (line1 as NSString).draw(at: NSPoint(x: hPad, y: top), withAttributes: drawAttrs)
+            (line2 as NSString).draw(at: NSPoint(x: hPad, y: top + lineHeight), withAttributes: drawAttrs)
+            return true
         }
-        statusItem.button?.attributedTitle = NSAttributedString(string: text, attributes: attrs)
+        image.isTemplate = !alert
+        return image
     }
 }
 
