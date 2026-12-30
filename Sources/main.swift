@@ -400,8 +400,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setRow("down", "    ↓ Download: \(netSpeedLong(downSpeed))")
 
         // ── Status-bar button: 两行，绘制成图片以精确控制垂直位置 ────────────────
-        //   上行: CPU% + ↑上传速度
-        //   下行: 温度 + ↓下载速度
+        //   上行: CPU%   + 上传速度
+        //   下行: 温度   + 下载速度
+        // (上下行即上传/下载，不再画 ↑↓ 箭头，省出菜单栏横向空间)
         // 每列宽度只取决于固定参考串(该列可能出现的最宽值)的实测宽度，
         // 与当前数值解耦 → 图片总宽恒定，左侧相邻图标不再被推着抖动。
         let tempStr = tempC.map { String(format: "%.0f°C", $0) } ?? "--"
@@ -419,9 +420,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 手绘状态栏文字。常规用模板图(系统按菜单栏明暗自动渲染黑/白)，
     /// 告警用亮黄色(非模板)。flipped(左上原点) 绘制回调坐标系直观、文字不镜像。
-    /// 布局: 左列右对齐(数字位稳定) + 箭头列 + 右列贴右缘，
+    /// 布局: 左列右对齐 + 右列贴右缘，两列之间固定间距；
     /// 各列宽用固定参考串量出，总宽恒定；实测(而非按字符数估算)可避免
-    /// 空格/标点/箭头 advance 不等宽带来的残余抖动。
+    /// 空格/标点 advance 不等宽带来的残余抖动。
     static func makeStatusImage(left1: String, right1: String,
                                 left2: String, right2: String,
                                 alert: Bool, verticalNudge: CGFloat = -1.0) -> NSImage {
@@ -435,11 +436,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         //   左列: "100%" / "199°C"(温度已封顶 199，恒 ≤4 字符)；
         //   右列: 速度无小数、最多 3 位，恒 ≤4 字符，取 "999X" 各档作基准。
         let leftW  = max(w("100%"), w("199°C"))
-        let arrowW = max(w("↑"), w("↓"))
         let rightW = max(w("999B"), w("999K"), w("999M"), w("999G"))
-        let gap: CGFloat = 3
+        // 无箭头分隔，两列都是数字，靠稍大间距保持可读性
+        let gap: CGFloat = 5
         let hPad: CGFloat = 2
-        let width = hPad * 2 + leftW + gap + arrowW + gap + rightW
+        let width = hPad * 2 + leftW + gap + rightW
         let totalTextH = lineHeight * 2
         // 左上原点: 两行整体在 barH 中居中，再叠加 nudge
         let top = ((barH - totalTextH) / 2).rounded(.down) + verticalNudge
@@ -455,12 +456,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             func draw(_ s: String, _ y: CGFloat, rightEdge: CGFloat) {
                 (s as NSString).draw(at: NSPoint(x: rightEdge - w(s), y: y), withAttributes: drawAttrs)
             }
-            draw(left1,  top,               rightEdge: hPad + leftW)
-            ("↑" as NSString).draw(at: NSPoint(x: hPad + leftW + gap, y: top), withAttributes: drawAttrs)
-            draw(right1, top,               rightEdge: width - hPad)
-            draw(left2,  top + lineHeight,  rightEdge: hPad + leftW)
-            ("↓" as NSString).draw(at: NSPoint(x: hPad + leftW + gap, y: top + lineHeight), withAttributes: drawAttrs)
-            draw(right2, top + lineHeight,  rightEdge: width - hPad)
+            draw(left1,  top,              rightEdge: hPad + leftW)
+            draw(right1, top,              rightEdge: width - hPad)
+            draw(left2,  top + lineHeight, rightEdge: hPad + leftW)
+            draw(right2, top + lineHeight, rightEdge: width - hPad)
             return true
         }
         image.isTemplate = !alert
