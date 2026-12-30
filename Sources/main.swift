@@ -131,8 +131,9 @@ final class SMCTemperatureReader {
     func packageTemperatureCelsius() -> Double? {
         var best: Double? = nil
         for k in Self.sensorKeys {
-            guard let v = readKey(k), v > 0, v < 120 else { continue }
-            if best == nil || v > best! { best = v }
+            guard let v = readKey(k), v > 0, v < 1000 else { continue }  // 过滤 0/负值/SMC 脏数据
+            let clamped = min(v, 199)                                    // 温度显示不超过 199°C
+            if best == nil || clamped > best! { best = clamped }
         }
         return best
     }
@@ -211,24 +212,32 @@ func gb(_ b: UInt64) -> String {
     String(format: "%.2f GB", Double(b) / 1_073_741_824.0)
 }
 
-/// Long form for menu rows, e.g. "1.4 MB/s"
+/// Long form for menu rows, e.g. "5 MB/s". 不显示小数，数值最多 3 位:
+/// 每档先按当前单位四舍五入，满 1000 才进位下一档，边界不会出现 "0 GB/s"。
 func netSpeedLong(_ bps: Double) -> String {
-    switch bps {
-    case ..<1_000:            return String(format: "%.0f B/s",  bps)
-    case ..<1_000_000:        return String(format: "%.1f KB/s", bps / 1_000)
-    case ..<1_000_000_000:    return String(format: "%.1f MB/s", bps / 1_000_000)
-    default:                  return String(format: "%.2f GB/s", bps / 1_000_000_000)
-    }
+    let v = max(0, bps.rounded())
+    if v < 1_000          { return String(format: "%.0f B/s",  v) }            // 0..999
+    let kb = (v / 1_000).rounded()
+    if kb < 1_000         { return String(format: "%.0f KB/s", kb) }           // 1..999
+    let mb = (kb / 1_000).rounded()
+    if mb < 1_000         { return String(format: "%.0f MB/s", mb) }           // 1..999
+    let gb = (mb / 1_000).rounded()
+    if gb < 1_000         { return String(format: "%.0f GB/s", gb) }           // 1..999
+    return "999+ GB/s"
 }
 
-/// Compact form for the status bar, e.g. "1.4M"
+/// Compact form for the status bar. 不显示小数，数值最多 3 位(999 封顶)，
+/// 进档方式与 netSpeedLong 相同；最长输出恒为 4 字符("999K")，宽度稳定。
 func netSpeedShort(_ bps: Double) -> String {
-    switch bps {
-    case ..<1_000:            return String(format: "%.0fB",  bps)
-    case ..<1_000_000:        return String(format: "%.0fK",  bps / 1_000)
-    case ..<1_000_000_000:    return String(format: "%.1fM",  bps / 1_000_000)
-    default:                  return String(format: "%.1fG",  bps / 1_000_000_000)
-    }
+    let v = max(0, bps.rounded())
+    if v < 1_000   { return String(format: "%.0fB", v) }          // 0..999B
+    let kb = (v / 1_000).rounded()
+    if kb < 1_000  { return String(format: "%.0fK", kb) }         // 1..999K
+    let mb = (kb / 1_000).rounded()
+    if mb < 1_000  { return String(format: "%.0fM", mb) }         // 1..999M
+    let gb = (mb / 1_000).rounded()
+    if gb < 1_000  { return String(format: "%.0fG", gb) }         // 1..999G
+    return "999G"
 }
 
 // MARK: - AppDelegate
@@ -393,34 +402,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // ── Status-bar button: 两行，绘制成图片以精确控制垂直位置 ────────────────
         //   上行: CPU% + ↑上传速度
         //   下行: 温度 + ↓下载速度
+        // 每列宽度只取决于固定参考串(该列可能出现的最宽值)的实测宽度，
+        // 与当前数值解耦 → 图片总宽恒定，左侧相邻图标不再被推着抖动。
         let tempStr = tempC.map { String(format: "%.0f°C", $0) } ?? "--"
         let cpuStr  = String(format: "%.0f%%", cpuPct)
-        // 左列统一宽度后再加固定右间距，上下行箭头纵向对齐
-        let leftWidth = max(cpuStr.count, tempStr.count)
-        let cpuPad  = cpuStr  + String(repeating: " ", count: leftWidth - cpuStr.count) + "  "
-        let tempPad = tempStr + String(repeating: " ", count: leftWidth - tempStr.count) + "  "
-        let line1 = cpuPad  + "↑" + netSpeedShort(upSpeed)
-        let line2 = tempPad + "↓" + netSpeedShort(downSpeed)
 
         let alert = cpuPct >= 85 || (tempC ?? 0) >= 95
         // 常规：模板色(系统按菜单栏背景自动渲染黑/白)；告警：亮黄色
-        statusItem.button?.image = AppDelegate.makeStatusImage(line1: line1, line2: line2, alert: alert)
+        statusItem.button?.image = AppDelegate.makeStatusImage(
+            left1: cpuStr, right1: netSpeedShort(upSpeed),
+            left2: tempStr, right2: netSpeedShort(downSpeed),
+            alert: alert)
         statusItem.button?.imagePosition = .imageOnly
         statusItem.button?.title = ""
     }
 
     /// 手绘状态栏文字。常规用模板图(系统按菜单栏明暗自动渲染黑/白)，
     /// 告警用亮黄色(非模板)。flipped(左上原点) 绘制回调坐标系直观、文字不镜像。
-    static func makeStatusImage(line1: String, line2: String, alert: Bool, verticalNudge: CGFloat = -1.0) -> NSImage {
+    /// 布局: 左列右对齐(数字位稳定) + 箭头列 + 右列贴右缘，
+    /// 各列宽用固定参考串量出，总宽恒定；实测(而非按字符数估算)可避免
+    /// 空格/标点/箭头 advance 不等宽带来的残余抖动。
+    static func makeStatusImage(left1: String, right1: String,
+                                left2: String, right2: String,
+                                alert: Bool, verticalNudge: CGFloat = -1.0) -> NSImage {
         let barH = NSStatusBar.system.thickness
         let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
         let lineHeight = (barH / 2).rounded(.up)
+        let measureAttrs: [NSAttributedString.Key: Any] = [.font: font]
+        func w(_ s: String) -> CGFloat { (s as NSString).size(withAttributes: measureAttrs).width }
 
-        let attrs: [NSAttributedString.Key: Any] = [.font: font]
-        let w1 = (line1 as NSString).size(withAttributes: attrs).width
-        let w2 = (line2 as NSString).size(withAttributes: attrs).width
+        // 列宽 = 该列可能出现的"最宽参考串"的实测宽度，与实际显示值无关:
+        //   左列: "100%" / "199°C"(温度已封顶 199，恒 ≤4 字符)；
+        //   右列: 速度无小数、最多 3 位，恒 ≤4 字符，取 "999X" 各档作基准。
+        let leftW  = max(w("100%"), w("199°C"))
+        let arrowW = max(w("↑"), w("↓"))
+        let rightW = max(w("999B"), w("999K"), w("999M"), w("999G"))
+        let gap: CGFloat = 3
         let hPad: CGFloat = 2
-        let width = max(w1, w2) + hPad * 2
+        let width = hPad * 2 + leftW + gap + arrowW + gap + rightW
         let totalTextH = lineHeight * 2
         // 左上原点: 两行整体在 barH 中居中，再叠加 nudge
         let top = ((barH - totalTextH) / 2).rounded(.down) + verticalNudge
@@ -433,8 +452,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let drawAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: drawColor]
 
         let image = NSImage(size: NSSize(width: width, height: barH), flipped: true) { _ in
-            (line1 as NSString).draw(at: NSPoint(x: hPad, y: top), withAttributes: drawAttrs)
-            (line2 as NSString).draw(at: NSPoint(x: hPad, y: top + lineHeight), withAttributes: drawAttrs)
+            func draw(_ s: String, _ y: CGFloat, rightEdge: CGFloat) {
+                (s as NSString).draw(at: NSPoint(x: rightEdge - w(s), y: y), withAttributes: drawAttrs)
+            }
+            draw(left1,  top,               rightEdge: hPad + leftW)
+            ("↑" as NSString).draw(at: NSPoint(x: hPad + leftW + gap, y: top), withAttributes: drawAttrs)
+            draw(right1, top,               rightEdge: width - hPad)
+            draw(left2,  top + lineHeight,  rightEdge: hPad + leftW)
+            ("↓" as NSString).draw(at: NSPoint(x: hPad + leftW + gap, y: top + lineHeight), withAttributes: drawAttrs)
+            draw(right2, top + lineHeight,  rightEdge: width - hPad)
             return true
         }
         image.isTemplate = !alert
