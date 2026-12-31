@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 NAME="MenuBarMonitor"
-VERSION="1.0"
+VERSION="1.0.1"
 ARCH="arm64"
 MIN_MACOS="14.0"
 OUT="dist"
