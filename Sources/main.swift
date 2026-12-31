@@ -168,6 +168,27 @@ func readMemory() -> MemInfo? {
                    app: app, wired: wired, compressed: compressed, free: free)
 }
 
+// MARK: - Disk
+
+struct DiskInfo {
+    var total: Int64       // bytes
+    var available: Int64   // bytes
+}
+
+/// 根卷容量与可用空间。可用空间用 important-usage 口径(含可清除空间)，
+/// 与 Finder「可用性空间」一致；纯 volumeAvailableCapacityKey 会偏小而显得不一致。
+func readDiskInfo() -> DiskInfo? {
+    let url = URL(fileURLWithPath: "/")
+    guard let v = try? url.resourceValues(forKeys: [
+        .volumeTotalCapacityKey,
+        .volumeAvailableCapacityForImportantUsageKey,
+    ]) else { return nil }
+    guard let total = v.volumeTotalCapacity, total > 0,
+          let available = v.volumeAvailableCapacityForImportantUsage,
+          available >= 0 else { return nil }
+    return DiskInfo(total: Int64(total), available: available)
+}
+
 // MARK: - Network  (sysctl NET_RT_IFLIST2 — 64-bit counters, all non-loopback interfaces)
 
 struct NetBytes { var sent: UInt64; var recv: UInt64 }
@@ -212,6 +233,17 @@ func gb(_ b: UInt64) -> String {
     String(format: "%.2f GB", Double(b) / 1_073_741_824.0)
 }
 
+/// 磁盘用十进制单位(1 TB = 10^12 B)，与厂商标称容量和 Finder 口径一致；
+/// 内存的 gb() 是二进制 GiB，两者不要混用。
+func diskSize(_ bytes: Int64) -> String {
+    let b = Double(bytes)
+    if b >= 1e12 { return String(format: "%.2f TB", b / 1e12) }
+    if b >= 1e9  { return String(format: "%.2f GB", b / 1e9) }
+    if b >= 1e6  { return String(format: "%.2f MB", b / 1e6) }
+    if b >= 1e3  { return String(format: "%.2f KB", b / 1e3) }
+    return String(format: "%.0f B", b)
+}
+
 /// Long form for menu rows, e.g. "5 MB/s". 不显示小数，数值最多 3 位:
 /// 每档先按当前单位四舍五入，满 1000 才进位下一档，边界不会出现 "0 GB/s"。
 func netSpeedLong(_ bps: Double) -> String {
@@ -254,6 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var cpuPct = 0.0, userPct = 0.0, sysPct = 0.0
     var tempC: Double? = nil
     var upSpeed = 0.0, downSpeed = 0.0
+    var diskInfo: DiskInfo? = readDiskInfo()
+    var diskAge = 0
     var timer: Timer?
     var launchItem: NSMenuItem?
 
@@ -309,6 +343,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Network section
         addRow("net", title: "Network:")
         for k in ["up", "down"] { addRow(k) }
+        menu.addItem(.separator())
+
+        // Disk section (root volume)
+        addRow("disk", title: "Disk:")
+        for k in ["dstotal", "dsfree", "dsused"] { addRow(k) }
         menu.addItem(.separator())
 
         // Actions
@@ -379,6 +418,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // ── Temperature (Apple SMC package sensors) ───────────────────────────
         tempC = smc.packageTemperatureCelsius()
 
+        // ── Disk (root volume; changes slowly, refresh every ~5s) ─────────────
+        diskAge += 1
+        if diskAge >= 5 {
+            diskAge = 0
+            if let d = readDiskInfo() { diskInfo = d }
+        }
+
         // ── Update menu items ─────────────────────────────────────────────────
         setRow("cpu",    String(format: "CPU: %.1f%%", cpuPct), emphasized: true)
         setRow("user",   String(format: "    User:   %.1f%%", userPct))
@@ -398,6 +444,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setRow("net",  "Network:", emphasized: true)
         setRow("up",   "    ↑ Upload:   \(netSpeedLong(upSpeed))")
         setRow("down", "    ↓ Download: \(netSpeedLong(downSpeed))")
+
+        if let d = diskInfo {
+            let used = d.total - d.available
+            let usedPct = d.total > 0 ? Double(used) / Double(d.total) * 100 : 0
+            setRow("disk", "Disk: \(diskSize(d.available)) free of \(diskSize(d.total))",
+                   emphasized: true)
+            setRow("dsfree",  "    Available:  \(diskSize(d.available))")
+            setRow("dstotal", "    Capacity:   \(diskSize(d.total))")
+            setRow("dsused",  String(format: "    Used:       %@ (%.0f%%)",
+                                     diskSize(used), usedPct))
+        } else {
+            setRow("disk", "Disk: --", emphasized: true)
+        }
 
         // ── Status-bar button: 两行，绘制成图片以精确控制垂直位置 ────────────────
         //   上行: CPU%   + 上传速度
