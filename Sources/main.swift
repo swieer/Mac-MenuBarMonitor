@@ -244,32 +244,42 @@ func diskSize(_ bytes: Int64) -> String {
     return String(format: "%.0f B", b)
 }
 
-/// Long form for menu rows, e.g. "5 MB/s". 不显示小数，数值最多 3 位:
-/// 每档先按当前单位四舍五入，满 1000 才进位下一档，边界不会出现 "0 GB/s"。
-func netSpeedLong(_ bps: Double) -> String {
-    let v = max(0, bps.rounded())
-    if v < 1_000          { return String(format: "%.0f B/s",  v) }            // 0..999
-    let kb = (v / 1_000).rounded()
-    if kb < 1_000         { return String(format: "%.0f KB/s", kb) }           // 1..999
-    let mb = (kb / 1_000).rounded()
-    if mb < 1_000         { return String(format: "%.0f MB/s", mb) }           // 1..999
-    let gb = (mb / 1_000).rounded()
-    if gb < 1_000         { return String(format: "%.0f GB/s", gb) }           // 1..999
-    return "999+ GB/s"
+/// 按 1000 进制选档。阈值取 999.5 而非 1000: 否则 999.6 会被 "%.0f" 四舍五入成
+/// "1000"，凭空多出 1 个字符、破坏状态栏定宽。
+private func netSpeedParts(_ bps: Double) -> (value: Double, unit: String) {
+    let v = max(0, bps)
+    if v < 999.5  { return (v, "B") }
+    let kb = v / 1e3
+    if kb < 999.5 { return (kb, "K") }
+    let mb = v / 1e6
+    if mb < 999.5 { return (mb, "M") }
+    let gb = v / 1e9
+    if gb < 999.5 { return (gb, "G") }
+    return (999, "G")
 }
 
-/// Compact form for the status bar. 不显示小数，数值最多 3 位(999 封顶)，
-/// 进档方式与 netSpeedLong 相同；最长输出恒为 4 字符("999K")，宽度稳定。
+/// 数值 <10 时保留 1 位小数("8.6K")，否则取整("12K".."999K")。
+/// 两者最长都是 4 字符("9.9K" == "999K")，所以状态栏列宽不受影响。
+/// 判定用四舍五入后的值，避免 "9.95→10.0" 这类恰好越界写成 5 字符。
+/// 恰好为 0 时不补小数，否则空闲网络会常年显示 "0.0B"。
+private func netSpeedValue(_ x0: Double) -> String {
+    let x1 = (x0 * 10).rounded() / 10
+    if x1 < 0.05 { return "0" }                                  // "0B" / "0K"
+    return x1 < 10 ? String(format: "%.1f", x1) : String(format: "%.0f", x0.rounded())
+}
+
+/// Long form for menu rows, e.g. "5 MB/s" / "8.6 MB/s". 数值最多 3 位。
+func netSpeedLong(_ bps: Double) -> String {
+    let p = netSpeedParts(bps)
+    // 单位 B 直接是 "B/s"，其余拼成 "KB/s"/"MB/s"/"GB/s"
+    let suffix = p.unit == "B" ? "B/s" : p.unit + "B/s"
+    return netSpeedValue(p.value) + " " + suffix
+}
+
+/// Compact form for the status bar, e.g. "8.6K" / "999K". 恒为 ≤4 字符。
 func netSpeedShort(_ bps: Double) -> String {
-    let v = max(0, bps.rounded())
-    if v < 1_000   { return String(format: "%.0fB", v) }          // 0..999B
-    let kb = (v / 1_000).rounded()
-    if kb < 1_000  { return String(format: "%.0fK", kb) }         // 1..999K
-    let mb = (kb / 1_000).rounded()
-    if mb < 1_000  { return String(format: "%.0fM", mb) }         // 1..999M
-    let gb = (mb / 1_000).rounded()
-    if gb < 1_000  { return String(format: "%.0fG", gb) }         // 1..999G
-    return "999G"
+    let p = netSpeedParts(bps)
+    return netSpeedValue(p.value) + p.unit
 }
 
 // MARK: - AppDelegate
@@ -493,9 +503,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 列宽 = 该列可能出现的"最宽参考串"的实测宽度，与实际显示值无关:
         //   左列: "100%" / "199°C"(温度已封顶 199，恒 ≤4 字符)；
-        //   右列: 速度无小数、最多 3 位，恒 ≤4 字符，取 "999X" 各档作基准。
+        //   右列: 速度恒 ≤4 字符(<10 带 1 位小数，如 "9.9K" 与 "999K" 等长)，
+        //         小数形态一并量一次，避免句点 advance 差异导致贴右缘溢出。
         let leftW  = max(w("100%"), w("199°C"))
-        let rightW = max(w("999B"), w("999K"), w("999M"), w("999G"))
+        let rightW = max(w("999B"), w("999K"), w("999M"), w("999G"),
+                         w("9.9B"), w("9.9K"), w("9.9M"), w("9.9G"))
         // 无箭头分隔，两列都是数字，靠稍大间距保持可读性
         let gap: CGFloat = 5
         let hPad: CGFloat = 2
